@@ -1,0 +1,6 @@
+{
+    "platforms": {
+        "android": { "packageName": "com.sigx.sqlite", "sourceDir": "android" },
+        "ios": { "sourceDir": "ios", "podspecPath": "ios/LynxSQLite.podspec" }
+    }
+}

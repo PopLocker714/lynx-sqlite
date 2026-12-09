@@ -1,0 +1,2 @@
+-keep class com.sigx.sqlite.SqliteModule { *; }
+-keep class com.sigx.sqlite.LynxLibraryProviderImpl { *; }

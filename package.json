@@ -1,0 +1,30 @@
+{
+    "name": "@lynx-lab/sqlite",
+    "version": "0.0.0-development.1",
+    "description": "On-device SQLite for Lynx applications",
+    "type": "module",
+    "license": "MIT",
+    "exports": {
+        ".": {
+            "types": "./dist/index.d.ts",
+            "default": "./dist/index.js"
+        }
+    },
+    "files": [
+        "dist",
+        "lynx.lib.json",
+        "android",
+        "ios",
+        "README.md",
+        "README.ru.md",
+        "LICENSE"
+    ],
+    "scripts": {
+        "build": "tsc",
+        "check": "biome check . && tsc --noEmit"
+    },
+    "devDependencies": {
+        "@biomejs/biome": "2.5.9",
+        "typescript": "5.9.3"
+    }
+}
