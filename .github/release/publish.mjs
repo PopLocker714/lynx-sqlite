@@ -6,11 +6,17 @@ import { publish } from 'libnpmpublish'
 
 const registry = 'https://registry.npmjs.org/'
 const packageName = '@lynx-lab/sqlite'
+const repository = 'PopLocker714/lynx-sqlite'
+const repositoryUrl = `https://github.com/${repository}`
 const oidcPackage = packageName.replace('/', '%2f')
 const archivePath = process.argv[2]
 const expectedSha256 = process.env.EXPECTED_SHA256 ?? ''
 
-if (process.env.GITHUB_ACTIONS !== 'true' || process.env.GITHUB_REF !== 'refs/heads/main') {
+if (
+    process.env.GITHUB_ACTIONS !== 'true' ||
+    process.env.GITHUB_REPOSITORY !== repository ||
+    process.env.GITHUB_REF !== 'refs/heads/main'
+) {
     throw new Error('Publication requires the GitHub Actions workflow on main')
 }
 if (!archivePath || !/^[0-9a-f]{64}$/.test(expectedSha256)) {
@@ -31,6 +37,7 @@ const metadata = JSON.parse(
 if (
     metadata.name !== packageName ||
     metadata.private === true ||
+    metadata.repository?.url !== repositoryUrl ||
     !/^\d+\.\d+\.\d+-rc\.[1-9]\d*$/.test(metadata.version)
 ) {
     throw new Error('Expected a public SQLite release candidate')
