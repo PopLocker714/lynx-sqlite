@@ -30,21 +30,28 @@ import com.lynx.react.bridge.ReadableType
  */
 @LynxNativeModule(name = "Sqlite")
 class SqliteModule(context: Context) : LynxModule(context) {
+    private val store = SqliteStore()
 
     @LynxMethod
     fun open(name: String?, @Suppress("UNUSED_PARAMETER") options: ReadableMap?, callback: Callback?) {
         val dbName = name?.takeIf { isPlainName(it) }
             ?: return err(callback, "Database name must be a plain file name")
-        try {
-            val file = mContext.getDatabasePath(dbName)
-            file.parentFile?.mkdirs()
-            val db = BundledDatabase.open(file)
-            val handle = SqliteStore.register(db)
-            callback?.invoke(JavaOnlyMap().apply { putInt("handle", handle) })
-        } catch (e: Exception) {
-            err(callback, e.message ?: "Unable to open database")
-        } catch (_: LinkageError) {
-            err(callback, "Unable to load bundled SQLite")
+        store.submitFileOperation {
+            try {
+                val file = mContext.getDatabasePath(dbName)
+                file.parentFile?.mkdirs()
+                val db = BundledDatabase.open(file)
+                val handle = store.register(db)
+                if (handle == null) {
+                    db.close()
+                } else {
+                    reply(callback, JavaOnlyMap().apply { putInt("handle", handle) })
+                }
+            } catch (e: Exception) {
+                err(callback, e.message ?: "Unable to open database")
+            } catch (_: LinkageError) {
+                err(callback, "Unable to load bundled SQLite")
+            }
         }
     }
 
@@ -118,7 +125,7 @@ class SqliteModule(context: Context) : LynxModule(context) {
     }
 
     private fun submit(handle: Int, callback: Callback?, action: (BundledDatabase) -> JavaOnlyMap) {
-        val entry = SqliteStore.get(handle)
+        val entry = store.get(handle)
             ?: return err(callback, "No open database for handle $handle")
         val accepted = entry.submit operation@{
             val result = try {
@@ -127,19 +134,28 @@ class SqliteModule(context: Context) : LynxModule(context) {
                 err(callback, error.message ?: "SQLite operation failed")
                 return@operation
             }
-            callback?.invoke(result)
+            reply(callback, result)
         }
         if (!accepted) err(callback, "No open database for handle $handle")
     }
 
     @LynxMethod
     fun close(handle: Int, callback: Callback?) {
-        val entry = SqliteStore.remove(handle)
+        val entry = store.remove(handle)
             ?: return err(callback, "No open database for handle $handle")
+        closeEntry(entry, callback)
+    }
+
+    override fun destroy() {
+        store.destroy().forEach { closeEntry(it, null) }
+        super.destroy()
+    }
+
+    private fun closeEntry(entry: SqliteStore.Entry, callback: Callback?) {
         entry.close {
             try {
                 entry.db.close()
-                callback?.invoke(JavaOnlyMap())
+                reply(callback, JavaOnlyMap())
             } catch (e: Exception) {
                 err(callback, e.message ?: "close failed")
             }
@@ -150,12 +166,14 @@ class SqliteModule(context: Context) : LynxModule(context) {
     fun deleteDatabase(name: String?, callback: Callback?) {
         val dbName = name?.takeIf { isPlainName(it) }
             ?: return err(callback, "Database name must be a plain file name")
-        try {
-            // Also removes the -wal/-shm sidecars.
-            mContext.deleteDatabase(dbName)
-            callback?.invoke(JavaOnlyMap())
-        } catch (e: Exception) {
-            err(callback, e.message ?: "deleteDatabase failed")
+        store.submitFileOperation {
+            try {
+                // Also removes the -wal/-shm sidecars.
+                mContext.deleteDatabase(dbName)
+                reply(callback, JavaOnlyMap())
+            } catch (e: Exception) {
+                err(callback, e.message ?: "deleteDatabase failed")
+            }
         }
     }
 
@@ -240,7 +258,11 @@ class SqliteModule(context: Context) : LynxModule(context) {
     }
 
     private fun err(callback: Callback?, message: String) {
-        callback?.invoke(JavaOnlyMap().apply { putString("error", message) })
+        reply(callback, JavaOnlyMap().apply { putString("error", message) })
+    }
+
+    private fun reply(callback: Callback?, result: JavaOnlyMap) {
+        if (callback != null) store.deliver { callback.invoke(result) }
     }
 
     /**

@@ -11,7 +11,7 @@ SQLite Bundled. iOS uses the system SQLite. SQL and migrations belong to the app
 | iOS | Lynx CocoaPods plugin installs the Pod. Register the Swift module on each Lynx view config |
 | Web | — |
 
-Install the provided development archive with `bun add ./lynx-lab-sqlite-0.0.0-development.2.tgz`
+Install the provided release candidate with `bun add ./lynx-lab-sqlite-0.1.0-rc.1.tgz`
 and rebuild the native app. On iOS run `bundle exec pod install` from the host's
 `ios` folder, import `LynxSQLite` in the host, and call
 `LynxSQLite.register(in: config)` before building the Lynx view.
@@ -45,8 +45,11 @@ Parameters and result cells support text, finite numbers and null. Use
 JavaScript safe integers where integer precision is required. The driver
 creates local database files in the application sandbox.
 Use app-owned read SQL with `query` and limit the size of result sets. Call
-`close()` when the owner finishes using the database. Closing a Lynx view
-alone does not close an open database.
+`close()` when the owner finishes using the database. Opening runs on a native
+worker. When Lynx destroys the owning native module, queued SQL finishes before
+its connection closes. Queued opens are skipped, and an open already in progress
+closes its connection when it completes. Teardown drops pending callbacks.
+Open a new connection to use the same file from a new runtime.
 
 The Android and iOS drivers are adapted from
 [@sigx/lynx-sqlite 0.35.0](https://registry.npmjs.org/@sigx/lynx-sqlite/-/lynx-sqlite-0.35.0.tgz)

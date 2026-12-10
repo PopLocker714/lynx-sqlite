@@ -1,19 +1,14 @@
 package com.sigx.sqlite
 
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Process-wide registry of open databases keyed by handle. Handles outlive
- * any single LynxView (Lynx may instantiate the module class per view —
- * same pattern as WebSocketTaskStore). Each entry owns a single-thread
- * executor: all statements for one database run serially off the JS
- * thread, which is what makes the JS-side operation queue's transaction
- * guarantees hold.
+ * The native module owns its connections. Each connection executes statements
+ * on one queue, including the final close after accepted work finishes.
  */
-internal object SqliteStore {
+internal class SqliteStore {
 
     class Entry(val db: BundledDatabase, private val executor: ExecutorService) {
         private var closed = false
@@ -33,10 +28,27 @@ internal object SqliteStore {
         }
     }
 
-    private val nextHandle = AtomicInteger(1)
-    private val entries = ConcurrentHashMap<Int, Entry>()
+    private val entries = mutableMapOf<Int, Entry>()
+    private val fileOperations = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "lynx-sqlite-files")
+    }
+    private var destroyed = false
 
-    fun register(db: BundledDatabase): Int {
+    @Synchronized
+    fun submitFileOperation(action: () -> Unit) {
+        if (!destroyed) {
+            fileOperations.execute {
+                if (isActive()) action()
+            }
+        }
+    }
+
+    @Synchronized
+    private fun isActive() = !destroyed
+
+    @Synchronized
+    fun register(db: BundledDatabase): Int? {
+        if (destroyed) return null
         val handle = nextHandle.getAndIncrement()
         entries[handle] = Entry(
             db,
@@ -45,7 +57,26 @@ internal object SqliteStore {
         return handle
     }
 
+    @Synchronized
     fun get(handle: Int): Entry? = entries[handle]
 
+    @Synchronized
     fun remove(handle: Int): Entry? = entries.remove(handle)
+
+    @Synchronized
+    fun deliver(action: () -> Unit) {
+        if (!destroyed) action()
+    }
+
+    @Synchronized
+    fun destroy(): List<Entry> {
+        if (destroyed) return emptyList()
+        destroyed = true
+        fileOperations.shutdown()
+        return entries.values.toList().also { entries.clear() }
+    }
+
+    private companion object {
+        val nextHandle = AtomicInteger(1)
+    }
 }

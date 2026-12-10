@@ -11,32 +11,60 @@ private struct SqliteError: Error {
     init(_ message: String) { self.message = message }
 }
 
-/// Process-wide registry of open databases keyed by handle. Handles outlive
-/// any single LynxView (Lynx may instantiate the module class per view —
-/// same pattern as WebSocketTaskStore). Each entry owns a serial queue: all
-/// statements for one database run serially off the JS thread, which is
-/// what makes the JS-side operation queue's transaction guarantees hold.
-final class SqliteStore {
-
-    static let shared = SqliteStore()
+/// Each native module owns its connections and queues their final close
+/// behind accepted statements.
+private final class SqliteStore {
 
     final class Entry {
         let db: OpaquePointer
-        let queue: DispatchQueue
+        private let queue: DispatchQueue
+        private let lock = NSLock()
+        private var closed = false
+
         init(db: OpaquePointer, queue: DispatchQueue) {
             self.db = db
             self.queue = queue
         }
+
+        func submit(_ action: @escaping () -> Void) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            guard !closed else { return false }
+            queue.async(execute: action)
+            return true
+        }
+
+        func close(_ action: @escaping () -> Void) {
+            lock.lock(); defer { lock.unlock() }
+            closed = true
+            queue.async(execute: action)
+        }
     }
 
-    private let lock = NSLock()
-    private var nextHandle = 1
+    private static let handleLock = NSLock()
+    private static var nextHandle = 1
+    private let lock = NSRecursiveLock()
+    private let fileOperations = DispatchQueue(label: "com.sigx.sqlite.files")
     private var entries: [Int: Entry] = [:]
+    private var destroyed = false
 
-    func register(db: OpaquePointer) -> Int {
+    private var isActive: Bool {
         lock.lock(); defer { lock.unlock() }
-        let handle = nextHandle
-        nextHandle += 1
+        return !destroyed
+    }
+
+    func submitFileOperation(_ action: @escaping () -> Void) {
+        fileOperations.async {
+            if self.isActive { action() }
+        }
+    }
+
+    func register(db: OpaquePointer) -> Int? {
+        lock.lock(); defer { lock.unlock() }
+        guard !destroyed else { return nil }
+        Self.handleLock.lock()
+        let handle = Self.nextHandle
+        Self.nextHandle += 1
+        Self.handleLock.unlock()
         entries[handle] = Entry(db: db, queue: DispatchQueue(label: "com.sigx.sqlite.db\(handle)"))
         return handle
     }
@@ -49,6 +77,21 @@ final class SqliteStore {
     func remove(_ handle: Int) -> Entry? {
         lock.lock(); defer { lock.unlock() }
         return entries.removeValue(forKey: handle)
+    }
+
+    func reply(_ callback: LynxCallbackBlock?, _ result: [String: Any]) {
+        guard let callback else { return }
+        lock.lock(); defer { lock.unlock() }
+        if !destroyed { callback(result) }
+    }
+
+    func destroy() -> [Entry] {
+        lock.lock(); defer { lock.unlock() }
+        guard !destroyed else { return [] }
+        destroyed = true
+        let owned = Array(entries.values)
+        entries.removeAll()
+        return owned
     }
 }
 
@@ -71,6 +114,7 @@ final class SqliteStore {
 /// Files live in `Library/Application Support/SQLite/<name>` — persisted,
 /// but not in the iCloud-backed Documents tree (chat history can be large).
 class SqliteModule: NSObject, LynxModule {
+    private let store = SqliteStore()
 
     @objc static var name: String { "Sqlite" }
 
@@ -95,55 +139,62 @@ class SqliteModule: NSObject, LynxModule {
 
     @objc func open(_ name: String?, options: NSDictionary?, callback: LynxCallbackBlock?) {
         guard let name = name, Self.isPlainName(name) else {
-            callback?(["error": "Database name must be a plain file name"])
+            store.reply(callback, ["error": "Database name must be a plain file name"])
             return
         }
-        let path = Self.databasePath(for: name)
-        try? FileManager.default.createDirectory(
-            atPath: (path as NSString).deletingLastPathComponent,
-            withIntermediateDirectories: true)
-        var db: OpaquePointer?
-        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
-        guard sqlite3_open_v2(path, &db, flags, nil) == SQLITE_OK, let handle = db else {
-            let message = db.map { String(cString: sqlite3_errmsg($0)) } ?? "Unable to open database"
-            if let db = db { sqlite3_close_v2(db) }
-            callback?(["error": message])
-            return
+        store.submitFileOperation { [store] in
+            let path = Self.databasePath(for: name)
+            try? FileManager.default.createDirectory(
+                atPath: (path as NSString).deletingLastPathComponent,
+                withIntermediateDirectories: true)
+            var db: OpaquePointer?
+            let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
+            guard sqlite3_open_v2(path, &db, flags, nil) == SQLITE_OK, let handle = db else {
+                let message = db.map { String(cString: sqlite3_errmsg($0)) } ?? "Unable to open database"
+                if let db = db { sqlite3_close_v2(db) }
+                store.reply(callback, ["error": message])
+                return
+            }
+            sqlite3_exec(handle, "PRAGMA journal_mode=WAL", nil, nil, nil)
+            guard let identifier = store.register(db: handle) else {
+                sqlite3_close_v2(handle)
+                return
+            }
+            store.reply(callback, ["handle": identifier])
         }
-        sqlite3_exec(handle, "PRAGMA journal_mode=WAL", nil, nil, nil)
-        callback?(["handle": SqliteStore.shared.register(db: handle)])
     }
 
     @objc func execute(_ handle: NSNumber, sql: String?, params: NSArray?, callback: LynxCallbackBlock?) {
-        guard let entry = SqliteStore.shared.get(handle.intValue) else {
-            callback?(["error": "No open database for handle \(handle)"])
+        guard let entry = store.get(handle.intValue) else {
+            store.reply(callback, ["error": "No open database for handle \(handle)"])
             return
         }
         guard let sql = sql, !sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            callback?(["error": "SQL is required"])
+            store.reply(callback, ["error": "SQL is required"])
             return
         }
-        entry.queue.async {
+        let accepted = entry.submit { [store] in
             do {
-                callback?(try Self.run(entry.db, sql: sql, params: params))
+                store.reply(callback, try Self.run(entry.db, sql: sql, params: params))
             } catch let e as SqliteError {
-                callback?(["error": e.message])
+                store.reply(callback, ["error": e.message])
             } catch {
-                callback?(["error": error.localizedDescription])
+                store.reply(callback, ["error": error.localizedDescription])
             }
         }
+        if !accepted { store.reply(callback, ["error": "No open database for handle \(handle)"]) }
     }
 
     @objc func executeBatch(_ handle: NSNumber, statements: NSArray?, callback: LynxCallbackBlock?) {
-        guard let entry = SqliteStore.shared.get(handle.intValue) else {
-            callback?(["error": "No open database for handle \(handle)"])
+        guard let entry = store.get(handle.intValue) else {
+            store.reply(callback, ["error": "No open database for handle \(handle)"])
             return
         }
         guard let statements = statements, statements.count > 0 else {
-            callback?(["rowsAffected": 0])
+            store.reply(callback, ["rowsAffected": 0])
             return
         }
-        entry.queue.async {
+        let accepted = entry.submit { [store] in
             do {
                 try Self.exec(entry.db, "BEGIN IMMEDIATE")
                 do {
@@ -156,17 +207,18 @@ class SqliteModule: NSObject, LynxModule {
                         total += (result["rowsAffected"] as? Int) ?? 0
                     }
                     try Self.exec(entry.db, "COMMIT")
-                    callback?(["rowsAffected": total])
+                    store.reply(callback, ["rowsAffected": total])
                 } catch {
                     try? Self.exec(entry.db, "ROLLBACK")
                     throw error
                 }
             } catch let e as SqliteError {
-                callback?(["error": e.message])
+                store.reply(callback, ["error": e.message])
             } catch {
-                callback?(["error": error.localizedDescription])
+                store.reply(callback, ["error": error.localizedDescription])
             }
         }
+        if !accepted { store.reply(callback, ["error": "No open database for handle \(handle)"]) }
     }
 
     @objc func beginTransaction(_ handle: NSNumber, callback: LynxCallbackBlock?) {
@@ -182,55 +234,68 @@ class SqliteModule: NSObject, LynxModule {
     }
 
     private func runControl(_ handle: NSNumber, _ sql: String, _ callback: LynxCallbackBlock?) {
-        guard let entry = SqliteStore.shared.get(handle.intValue) else {
-            callback?(["error": "No open database for handle \(handle)"])
+        guard let entry = store.get(handle.intValue) else {
+            store.reply(callback, ["error": "No open database for handle \(handle)"])
             return
         }
-        entry.queue.async {
+        let accepted = entry.submit { [store] in
             do {
                 try Self.exec(entry.db, sql)
-                callback?([String: Any]())
+                store.reply(callback, [:])
             } catch let e as SqliteError {
-                callback?(["error": e.message])
+                store.reply(callback, ["error": e.message])
             } catch {
-                callback?(["error": error.localizedDescription])
+                store.reply(callback, ["error": error.localizedDescription])
             }
         }
+        if !accepted { store.reply(callback, ["error": "No open database for handle \(handle)"]) }
     }
 
     @objc func close(_ handle: NSNumber, callback: LynxCallbackBlock?) {
-        guard let entry = SqliteStore.shared.remove(handle.intValue) else {
-            callback?(["error": "No open database for handle \(handle)"])
+        guard let entry = store.remove(handle.intValue) else {
+            store.reply(callback, ["error": "No open database for handle \(handle)"])
             return
         }
-        entry.queue.async {
+        closeEntry(entry, callback: callback)
+    }
+
+    @objc func destroy() {
+        for entry in store.destroy() { closeEntry(entry, callback: nil) }
+    }
+
+    deinit { destroy() }
+
+    private func closeEntry(_ entry: SqliteStore.Entry, callback: LynxCallbackBlock?) {
+        entry.close { [store] in
             if sqlite3_close_v2(entry.db) == SQLITE_OK {
-                callback?([String: Any]())
+                store.reply(callback, [:])
             } else {
-                callback?(["error": String(cString: sqlite3_errmsg(entry.db))])
+                store.reply(callback, ["error": String(cString: sqlite3_errmsg(entry.db))])
             }
         }
     }
 
     @objc func deleteDatabase(_ name: String?, callback: LynxCallbackBlock?) {
         guard let name = name, Self.isPlainName(name) else {
-            callback?(["error": "Database name must be a plain file name"])
+            store.reply(callback, ["error": "Database name must be a plain file name"])
             return
         }
-        let path = Self.databasePath(for: name)
-        let fm = FileManager.default
-        for suffix in ["", "-wal", "-shm"] {
-            let p = path + suffix
-            if fm.fileExists(atPath: p) {
-                do {
-                    try fm.removeItem(atPath: p)
-                } catch {
-                    callback?(["error": error.localizedDescription])
-                    return
+        store.submitFileOperation { [store] in
+            let path = Self.databasePath(for: name)
+            let fm = FileManager.default
+            for suffix in ["", "-wal", "-shm"] {
+                let p = path + suffix
+                if fm.fileExists(atPath: p) {
+                    do {
+                        try fm.removeItem(atPath: p)
+                    } catch {
+                        store.reply(callback, ["error": error.localizedDescription])
+                        return
+                    }
                 }
             }
+            store.reply(callback, [:])
         }
-        callback?([String: Any]())
     }
 
     // MARK: - statement execution
