@@ -38,6 +38,7 @@ if (
     metadata.name !== packageName ||
     metadata.private === true ||
     metadata.repository?.url !== repositoryUrl ||
+    (metadata.tag !== undefined && metadata.tag !== 'next') ||
     !/^\d+\.\d+\.\d+-rc\.[1-9]\d*$/.test(metadata.version)
 ) {
     throw new Error('Expected a public SQLite release candidate')
