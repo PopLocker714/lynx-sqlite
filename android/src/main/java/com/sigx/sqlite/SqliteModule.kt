@@ -1,10 +1,6 @@
 package com.sigx.sqlite
 
 import android.content.Context
-import android.database.Cursor
-import android.database.sqlite.SQLiteCursor
-import android.database.sqlite.SQLiteDatabase
-import android.database.sqlite.SQLiteProgram
 import com.lynx.jsbridge.LynxMethod
 import com.lynx.jsbridge.LynxModule
 import com.lynx.jsbridge.LynxNativeModule
@@ -16,10 +12,9 @@ import com.lynx.react.bridge.ReadableMap
 import com.lynx.react.bridge.ReadableType
 
 /**
- * Embedded SQLite database module (framework `android.database.sqlite`,
- * no bundled C library).
+ * SQLite database module backed by AndroidX BundledSQLiteDriver.
  *
- * JS usage (via the `@sigx/lynx-sqlite` wrapper, not directly):
+ * JS usage (via the `@lynx-lab/sqlite` wrapper):
  *
  *   NativeModules.Sqlite.open(name, options, cb)            -> { handle }
  *   NativeModules.Sqlite.execute(handle, sql, params, cb)   -> { rows, rowsAffected, insertId? }
@@ -43,58 +38,42 @@ class SqliteModule(context: Context) : LynxModule(context) {
         try {
             val file = mContext.getDatabasePath(dbName)
             file.parentFile?.mkdirs()
-            val db = SQLiteDatabase.openOrCreateDatabase(file, null)
-            db.enableWriteAheadLogging()
+            val db = BundledDatabase.open(file)
             val handle = SqliteStore.register(db)
             callback?.invoke(JavaOnlyMap().apply { putInt("handle", handle) })
         } catch (e: Exception) {
             err(callback, e.message ?: "Unable to open database")
+        } catch (_: LinkageError) {
+            err(callback, "Unable to load bundled SQLite")
         }
     }
 
     @LynxMethod
     fun execute(handle: Int, sql: String?, params: ReadableArray?, callback: Callback?) {
-        val entry = SqliteStore.get(handle)
-            ?: return err(callback, "No open database for handle $handle")
         if (sql.isNullOrBlank()) return err(callback, "SQL is required")
-        entry.executor.execute {
-            try {
-                callback?.invoke(runStatement(entry.db, sql, params))
-            } catch (e: Exception) {
-                err(callback, e.message ?: "Statement failed")
-            }
-        }
+        submit(handle, callback) { db -> runStatement(db, sql, params) }
     }
 
     @LynxMethod
     fun queryRows(handle: Int, sql: String?, params: ReadableArray?, callback: Callback?) {
-        val entry = SqliteStore.get(handle)
-            ?: return err(callback, "No open database for handle $handle")
         if (sql.isNullOrBlank()) return err(callback, "SQL is required")
-        entry.executor.execute {
-            try {
-                callback?.invoke(query(entry.db, sql, params))
-            } catch (e: Exception) {
-                err(callback, e.message ?: "Query failed")
+        submit(handle, callback) { db ->
+            db.prepare(sql).use { statement ->
+                if (params != null) bindParams(statement, params)
+                query(statement)
             }
         }
     }
 
     @LynxMethod
     fun executeBatch(handle: Int, statements: ReadableArray?, callback: Callback?) {
-        val entry = SqliteStore.get(handle)
-            ?: return err(callback, "No open database for handle $handle")
-        if (statements == null || statements.size() == 0) {
-            callback?.invoke(JavaOnlyMap().apply { putInt("rowsAffected", 0) })
-            return
-        }
-        entry.executor.execute {
-            val db = entry.db
-            var began = false
+        submit(handle, callback) { db ->
+            if (statements == null || statements.size() == 0) {
+                return@submit JavaOnlyMap().apply { putInt("rowsAffected", 0) }
+            }
+            db.execute("BEGIN IMMEDIATE")
+            var total = 0.0
             try {
-                db.beginTransaction()
-                began = true
-                var total = 0.0
                 for (i in 0 until statements.size()) {
                     val stmt = statements.getMap(i)
                         ?: throw IllegalArgumentException("Statement $i is not an object")
@@ -103,66 +82,61 @@ class SqliteModule(context: Context) : LynxModule(context) {
                     val result = runStatement(db, sql, stmt.getArray("params"))
                     total += result.getDouble("rowsAffected")
                 }
-                db.setTransactionSuccessful()
-                db.endTransaction()
-                began = false
-                callback?.invoke(JavaOnlyMap().apply { putDouble("rowsAffected", total) })
-            } catch (e: Exception) {
-                if (began) {
-                    try { db.endTransaction() } catch (_: Exception) {}
+                db.execute("COMMIT")
+            } catch (error: Exception) {
+                try {
+                    db.execute("ROLLBACK")
+                } catch (rollbackError: Exception) {
+                    error.addSuppressed(rollbackError)
                 }
-                err(callback, e.message ?: "Batch failed")
+                throw error
             }
+            JavaOnlyMap().apply { putDouble("rowsAffected", total) }
         }
     }
 
     @LynxMethod
     fun beginTransaction(handle: Int, callback: Callback?) {
-        val entry = SqliteStore.get(handle)
-            ?: return err(callback, "No open database for handle $handle")
-        entry.executor.execute {
-            try {
-                entry.db.beginTransaction()
-                callback?.invoke(JavaOnlyMap())
-            } catch (e: Exception) {
-                err(callback, e.message ?: "beginTransaction failed")
-            }
-        }
+        transactionCommand(handle, "BEGIN IMMEDIATE", callback)
     }
 
     @LynxMethod
     fun commit(handle: Int, callback: Callback?) {
-        endTransaction(handle, commit = true, callback)
+        transactionCommand(handle, "COMMIT", callback)
     }
 
     @LynxMethod
     fun rollback(handle: Int, callback: Callback?) {
-        endTransaction(handle, commit = false, callback)
+        transactionCommand(handle, "ROLLBACK", callback)
     }
 
-    private fun endTransaction(handle: Int, commit: Boolean, callback: Callback?) {
+    private fun transactionCommand(handle: Int, sql: String, callback: Callback?) {
+        submit(handle, callback) { db ->
+            db.execute(sql)
+            JavaOnlyMap()
+        }
+    }
+
+    private fun submit(handle: Int, callback: Callback?, action: (BundledDatabase) -> JavaOnlyMap) {
         val entry = SqliteStore.get(handle)
             ?: return err(callback, "No open database for handle $handle")
-        entry.executor.execute {
-            try {
-                if (!entry.db.inTransaction()) {
-                    err(callback, "No transaction in progress")
-                    return@execute
-                }
-                if (commit) entry.db.setTransactionSuccessful()
-                entry.db.endTransaction()
-                callback?.invoke(JavaOnlyMap())
-            } catch (e: Exception) {
-                err(callback, e.message ?: "endTransaction failed")
+        val accepted = entry.submit operation@{
+            val result = try {
+                action(entry.db)
+            } catch (error: Exception) {
+                err(callback, error.message ?: "SQLite operation failed")
+                return@operation
             }
+            callback?.invoke(result)
         }
+        if (!accepted) err(callback, "No open database for handle $handle")
     }
 
     @LynxMethod
     fun close(handle: Int, callback: Callback?) {
         val entry = SqliteStore.remove(handle)
             ?: return err(callback, "No open database for handle $handle")
-        entry.executor.execute {
+        entry.close {
             try {
                 entry.db.close()
                 callback?.invoke(JavaOnlyMap())
@@ -170,7 +144,6 @@ class SqliteModule(context: Context) : LynxModule(context) {
                 err(callback, e.message ?: "close failed")
             }
         }
-        entry.executor.shutdown() // runs the queued close, then stops the thread
     }
 
     @LynxMethod
@@ -188,60 +161,49 @@ class SqliteModule(context: Context) : LynxModule(context) {
 
     // ── statement execution ────────────────────────────────────────────────
 
-    private fun runStatement(db: SQLiteDatabase, sql: String, params: ReadableArray?): JavaOnlyMap {
-        val head = firstKeyword(sql)
-        return when {
-            head == "SELECT" || head == "EXPLAIN" || head == "VALUES" -> query(db, sql, params)
-            // A CTE prefix can front INSERT/UPDATE/DELETE — those must go
-            // through the write path (the query API can't run DML).
-            head == "WITH" && !WRITE_VERB.containsMatchIn(sql) -> query(db, sql, params)
-            // PRAGMA reads return a cursor; PRAGMA assignments don't.
-            head == "PRAGMA" && !sql.contains('=') -> query(db, sql, params)
-            head == "PRAGMA" -> {
-                db.execSQL(sql)
-                emptyResult()
-            }
-            else -> write(db, sql, params, head)
+    private fun runStatement(db: BundledDatabase, sql: String, params: ReadableArray?): JavaOnlyMap {
+        db.prepare(sql).use { statement ->
+            if (params != null) bindParams(statement, params)
+            if (statement.columnCount > 0) return query(statement)
+            statement.step()
         }
+
+        val result = JavaOnlyMap().apply { putArray("rows", JavaOnlyArray()) }
+        when (firstKeyword(sql)) {
+            "INSERT", "REPLACE" -> {
+                val inserted = db.readLong("SELECT changes()") > 0
+                result.putInt("rowsAffected", if (inserted) 1 else 0)
+                if (inserted) {
+                    result.putDouble("insertId", db.readLong("SELECT last_insert_rowid()").toDouble())
+                }
+            }
+            "UPDATE", "DELETE", "WITH" -> {
+                result.putDouble("rowsAffected", db.readLong("SELECT changes()").toDouble())
+            }
+            else -> result.putInt("rowsAffected", 0)
+        }
+        return result
     }
 
-    private fun query(db: SQLiteDatabase, sql: String, params: ReadableArray?): JavaOnlyMap {
-        val cursor = if (params == null || params.size() == 0) {
-            db.rawQuery(sql, null)
-        } else {
-            // rawQuery(sql, selectionArgs) binds everything as TEXT —
-            // a CursorFactory lets us bind typed values instead.
-            db.rawQueryWithFactory(
-                { _, driver, editTable, q ->
-                    bindParams(q, params)
-                    SQLiteCursor(driver, editTable, q)
-                },
-                // editTable is annotated non-null in current SDKs; "" means
-                // no editable table, which is right for a read-only query.
-                sql, null, "",
-            )
-        }
+    private fun query(statement: BundledDatabase.Statement): JavaOnlyMap {
         val rows = JavaOnlyArray()
-        try {
-            while (cursor.moveToNext()) {
-                val row = JavaOnlyMap()
-                for (i in 0 until cursor.columnCount) {
-                    val column = cursor.getColumnName(i)
-                    when (cursor.getType(i)) {
-                        Cursor.FIELD_TYPE_NULL -> row.putNull(column)
-                        Cursor.FIELD_TYPE_INTEGER -> row.putDouble(column, cursor.getLong(i).toDouble())
-                        Cursor.FIELD_TYPE_FLOAT -> row.putDouble(column, cursor.getDouble(i))
-                        Cursor.FIELD_TYPE_STRING -> row.putString(column, cursor.getString(i))
-                        else -> throw IllegalArgumentException(
-                            "BLOB columns are not supported (column \"$column\") — " +
-                                "store a file path or base64 TEXT instead",
-                        )
-                    }
+        val columns = List(statement.columnCount) { statement.getColumnName(it) }
+        while (statement.step()) {
+            val row = JavaOnlyMap()
+            for ((index, column) in columns.withIndex()) {
+                when (statement.getColumnType(index)) {
+                    BundledDatabase.Statement.NULL -> row.putNull(column)
+                    BundledDatabase.Statement.INTEGER ->
+                        row.putDouble(column, statement.getLong(index).toDouble())
+                    BundledDatabase.Statement.FLOAT -> row.putDouble(column, statement.getDouble(index))
+                    BundledDatabase.Statement.TEXT -> row.putString(column, statement.getText(index))
+                    else -> throw IllegalArgumentException(
+                        "BLOB columns are not supported (column \"$column\") — " +
+                            "store a file path or base64 TEXT instead",
+                    )
                 }
-                rows.pushMap(row)
             }
-        } finally {
-            cursor.close()
+            rows.pushMap(row)
         }
         return JavaOnlyMap().apply {
             putArray("rows", rows)
@@ -249,46 +211,20 @@ class SqliteModule(context: Context) : LynxModule(context) {
         }
     }
 
-    private fun write(db: SQLiteDatabase, sql: String, params: ReadableArray?, head: String): JavaOnlyMap {
-        val statement = db.compileStatement(sql)
-        try {
-            if (params != null) bindParams(statement, params)
-            val result = JavaOnlyMap().apply { putArray("rows", JavaOnlyArray()) }
-            when (head) {
-                "INSERT", "REPLACE" -> {
-                    val insertId = statement.executeInsert()
-                    result.putInt("rowsAffected", if (insertId == -1L) 0 else 1)
-                    if (insertId != -1L) result.putDouble("insertId", insertId.toDouble())
-                }
-                "UPDATE", "DELETE", "WITH" -> {
-                    result.putInt("rowsAffected", statement.executeUpdateDelete())
-                }
-                else -> {
-                    // DDL and friends — no row count.
-                    statement.execute()
-                    result.putInt("rowsAffected", 0)
-                }
-            }
-            return result
-        } finally {
-            statement.close()
-        }
-    }
-
     /** Typed 1-based binds. The JS side pre-coerces params to string | number | null. */
-    private fun bindParams(program: SQLiteProgram, params: ReadableArray) {
+    private fun bindParams(statement: BundledDatabase.Statement, params: ReadableArray) {
         for (i in 0 until params.size()) {
             val index = i + 1
             when (params.getType(i)) {
-                ReadableType.Null -> program.bindNull(index)
-                ReadableType.String -> program.bindString(index, params.getString(i))
+                ReadableType.Null -> statement.bindNull(index)
+                ReadableType.String -> statement.bindText(index, params.getString(i))
                 ReadableType.Number -> {
                     val d = params.getDouble(i)
                     // Integral doubles bind as INTEGER so id comparisons are exact.
                     if (d == Math.floor(d) && !d.isInfinite() && Math.abs(d) <= MAX_SAFE_INTEGER) {
-                        program.bindLong(index, d.toLong())
+                        statement.bindLong(index, d.toLong())
                     } else {
-                        program.bindDouble(index, d)
+                        statement.bindDouble(index, d)
                     }
                 }
                 else -> throw IllegalArgumentException(
@@ -301,11 +237,6 @@ class SqliteModule(context: Context) : LynxModule(context) {
     private fun firstKeyword(sql: String): String {
         val m = HEAD_KEYWORD.find(sql)
         return m?.groupValues?.get(1)?.uppercase() ?: ""
-    }
-
-    private fun emptyResult(): JavaOnlyMap = JavaOnlyMap().apply {
-        putArray("rows", JavaOnlyArray())
-        putInt("rowsAffected", 0)
     }
 
     private fun err(callback: Callback?, message: String) {
@@ -323,7 +254,6 @@ class SqliteModule(context: Context) : LynxModule(context) {
     private companion object {
         val PLAIN_NAME = Regex("^[A-Za-z0-9._-]+$")
         val HEAD_KEYWORD = Regex("^[\\s(]*([A-Za-z]+)")
-        val WRITE_VERB = Regex("\\b(insert|update|delete|replace)\\b", RegexOption.IGNORE_CASE)
         const val MAX_SAFE_INTEGER = 9007199254740992.0 // 2^53
     }
 }

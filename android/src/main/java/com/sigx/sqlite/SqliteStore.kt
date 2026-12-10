@@ -1,6 +1,5 @@
 package com.sigx.sqlite
 
-import android.database.sqlite.SQLiteDatabase
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -16,12 +15,28 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 internal object SqliteStore {
 
-    class Entry(val db: SQLiteDatabase, val executor: ExecutorService)
+    class Entry(val db: BundledDatabase, private val executor: ExecutorService) {
+        private var closed = false
+
+        @Synchronized
+        fun submit(action: () -> Unit): Boolean {
+            if (closed) return false
+            executor.execute(action)
+            return true
+        }
+
+        @Synchronized
+        fun close(action: () -> Unit) {
+            closed = true
+            executor.execute(action)
+            executor.shutdown()
+        }
+    }
 
     private val nextHandle = AtomicInteger(1)
     private val entries = ConcurrentHashMap<Int, Entry>()
 
-    fun register(db: SQLiteDatabase): Int {
+    fun register(db: BundledDatabase): Int {
         val handle = nextHandle.getAndIncrement()
         entries[handle] = Entry(
             db,

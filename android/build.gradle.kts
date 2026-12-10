@@ -21,7 +21,8 @@ android {
 }
 
 dependencies {
+    implementation("androidx.sqlite:sqlite-bundled:2.5.2")
     compileOnly("org.lynxsdk.lynx:lynx:3.9.0")
-    compileOnly("androidx.annotation:annotation:1.9.1")
+    compileOnly("androidx.annotation:annotation:1.8.1")
     kapt("org.lynxsdk.lynx:lynx-processor:3.9.0")
 }

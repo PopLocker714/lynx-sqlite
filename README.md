@@ -2,8 +2,8 @@
 
 [Русский](README.ru.md)
 
-Local SQLite for Lynx apps. This development candidate uses the system SQLite
-on Android and iOS. SQL and migrations belong to the app.
+Local SQLite for Lynx apps. Android includes SQLite with FTS5 through AndroidX
+SQLite Bundled. iOS uses the system SQLite. SQL and migrations belong to the app.
 
 | Platform | Sparkling integration |
 |---|---|
@@ -11,10 +11,16 @@ on Android and iOS. SQL and migrations belong to the app.
 | iOS | Lynx CocoaPods plugin installs the Pod. Register the Swift module on each Lynx view config |
 | Web | — |
 
-Install the provided development archive with `bun add ./lynx-lab-sqlite-0.0.0-development.1.tgz`
+Install the provided development archive with `bun add ./lynx-lab-sqlite-0.0.0-development.2.tgz`
 and rebuild the native app. On iOS run `bundle exec pod install` from the host's
 `ios` folder, import `LynxSQLite` in the host, and call
 `LynxSQLite.register(in: config)` before building the Lynx view.
+
+Android needs D8/R8 with Kotlin 2.x metadata support. Sparkling's bundled
+D8 4.0.52 (AGP 7.4.2) fails to compile the AndroidX dependency.
+Use portable SQLite collations such as `BINARY` or `NOCASE` in schemas shared
+with earlier versions. Android framework collations such as `LOCALIZED` are
+unavailable in the bundled engine.
 
 ```ts
 import { openDatabase } from '@lynx-lab/sqlite'

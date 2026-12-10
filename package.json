@@ -1,6 +1,6 @@
 {
     "name": "@lynx-lab/sqlite",
-    "version": "0.0.0-development.1",
+    "version": "0.0.0-development.2",
     "description": "On-device SQLite for Lynx applications",
     "type": "module",
     "license": "MIT",
